@@ -10,20 +10,21 @@ and the same memory.
 
 ## Install
 
-The daemon (Linux or macOS):
+One command installs the daemon and the CLI (Linux or macOS):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/m4rs1l/openbutler-daemon/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/m4rs1l/openbutler/main/install.sh | sh
 ```
 
-The daemon (Windows PowerShell):
+Windows (PowerShell):
 
 ```powershell
-irm https://raw.githubusercontent.com/m4rs1l/openbutler-daemon/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/m4rs1l/openbutler/main/install.ps1 | iex
 ```
 
-The CLI: download `openbutler-*` for your platform from the
-[cli releases](https://github.com/m4rs1l/openbutler-cli/releases).
+The installer verifies the download against `SHA256SUMS` and records the
+execution boundary once (docker when the engine is running, the OS-native
+sandbox where one exists, otherwise an approval gate).
 
 Any single component can also be installed straight from its own
 repository at a chosen version.

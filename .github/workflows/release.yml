@@ -1,0 +1,166 @@
+name: release
+
+# The umbrella release. release.yaml pins the daemon and cli pair; this
+# workflow downloads exactly those assets, verifies both components'
+# checksums, merges them into one bundle per platform and publishes it.
+# A tag push (v2026.12.9) or a manual run with the same version does it.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version as YYYY.M.D (without the leading v)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve the release version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            version="${{ inputs.version }}"
+          else
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]{4}\.[0-9]{1,2}\.[0-9]{1,2}$'; then
+            echo "version must look like 2026.12.9, got: $version" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Read the pinned component versions
+        id: pin
+        run: |
+          daemon_repo="$(grep -A3 '^  daemon:' release.yaml | awk '/repo:/{print $2; exit}')"
+          daemon_tag="$(grep -A3 '^  daemon:' release.yaml | awk '/tag:/{print $2; exit}')"
+          cli_repo="$(grep -A3 '^  cli:' release.yaml | awk '/repo:/{print $2; exit}')"
+          cli_tag="$(grep -A3 '^  cli:' release.yaml | awk '/tag:/{print $2; exit}')"
+          for value in "$daemon_repo" "$daemon_tag" "$cli_repo" "$cli_tag"; do
+            if [ -z "$value" ]; then
+              echo "release.yaml is missing a pin (daemon/cli repo and tag are all required)" >&2
+              exit 1
+            fi
+          done
+          {
+            echo "daemon_repo=$daemon_repo"
+            echo "daemon_tag=$daemon_tag"
+            echo "cli_repo=$cli_repo"
+            echo "cli_tag=$cli_tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Fetch, verify and merge the component assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          DAEMON_REPO: ${{ steps.pin.outputs.daemon_repo }}
+          DAEMON_TAG: ${{ steps.pin.outputs.daemon_tag }}
+          CLI_REPO: ${{ steps.pin.outputs.cli_repo }}
+          CLI_TAG: ${{ steps.pin.outputs.cli_tag }}
+        run: |
+          set -eu
+          dver="${DAEMON_TAG#v}"
+          cver="${CLI_TAG#v}"
+          mkdir -p fetch stage out
+          cd fetch
+
+          curl -fsSL -o daemon.SHA256SUMS \
+            "https://github.com/$DAEMON_REPO/releases/download/$DAEMON_TAG/SHA256SUMS"
+          curl -fsSL -o cli.SHA256SUMS \
+            "https://github.com/$CLI_REPO/releases/download/$CLI_TAG/SHA256SUMS"
+
+          for platform in linux-amd64 linux-arm64 windows-amd64; do
+            case "$platform" in
+              windows-*) ext=zip ;;
+              *) ext=tar.gz ;;
+            esac
+            d_asset="openbutlerd-$dver-$platform.$ext"
+            c_asset="openbutler-$cver-$platform.$ext"
+
+            curl -fsSL -o "$d_asset" \
+              "https://github.com/$DAEMON_REPO/releases/download/$DAEMON_TAG/$d_asset"
+            curl -fsSL -o "$c_asset" \
+              "https://github.com/$CLI_REPO/releases/download/$CLI_TAG/$c_asset"
+
+            # Each component's own checksum file must cover what we fetched;
+            # an asset missing from it fails the grep and stops the run.
+            grep " $d_asset\$" daemon.SHA256SUMS | sha256sum -c -
+            grep " $c_asset\$" cli.SHA256SUMS | sha256sum -c -
+
+            rm -rf dx cx
+            mkdir dx cx
+            if [ "$ext" = "zip" ]; then
+              unzip -q "$d_asset" -d dx
+              unzip -q "$c_asset" -d cx
+            else
+              tar -xzf "$d_asset" -C dx
+              tar -xzf "$c_asset" -C cx
+            fi
+            d_stage="$(find dx -maxdepth 1 -mindepth 1 -type d | head -1)"
+            c_stage="$(find cx -maxdepth 1 -mindepth 1 -type d | head -1)"
+            [ -n "$d_stage" ] && [ -n "$c_stage" ] || {
+              echo "unexpected archive layout for $platform" >&2
+              exit 1
+            }
+
+            bundle="openbutler-$VERSION-$platform"
+            rm -rf "../stage/$bundle"
+            mkdir -p "../stage/$bundle"
+
+            # The daemon archive is the base (binary, sidecar, node runtime).
+            cp -R "$d_stage"/. "../stage/$bundle/"
+            # The cli contributes its binary only; its LICENSE and README
+            # would collide with the umbrella's own copies below.
+            if [ "$ext" = "zip" ]; then
+              cp "$c_stage/openbutler.exe" "../stage/$bundle/"
+            else
+              cp "$c_stage/openbutler" "../stage/$bundle/"
+            fi
+
+            # Ship both licences explicitly: the umbrella and the daemon are
+            # Apache-2.0, the cli is MIT.
+            cp "$GITHUB_WORKSPACE/LICENSE" "../stage/$bundle/LICENSE"
+            cp "$c_stage/LICENSE" "../stage/$bundle/LICENSE.mit"
+            cp "$GITHUB_WORKSPACE/README.md" "../stage/$bundle/README.md"
+            cp "$GITHUB_WORKSPACE/NOTICE" "../stage/$bundle/NOTICE"
+
+            cd ../stage
+            if [ "$ext" = "zip" ]; then
+              zip -qr "../out/$bundle.zip" "$bundle"
+            else
+              tar -czf "../out/$bundle.tar.gz" "$bundle"
+            fi
+            cd ../fetch
+          done
+
+          cd ../out
+          sha256sum openbutler-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          DAEMON_TAG: ${{ steps.pin.outputs.daemon_tag }}
+          CLI_TAG: ${{ steps.pin.outputs.cli_tag }}
+        run: |
+          set -eu
+          cd out
+          if gh release view "v$VERSION" --repo m4rs1l/openbutler >/dev/null 2>&1; then
+            gh release upload "v$VERSION" --repo m4rs1l/openbutler ./* --clobber
+          else
+            gh release create "v$VERSION" --repo m4rs1l/openbutler \
+              --title "openbutler $VERSION" \
+              --notes "Daemon $DAEMON_TAG and cli $CLI_TAG — the tested pair pinned in release.yaml." \
+              ./*
+          fi
