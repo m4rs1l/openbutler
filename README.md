@@ -1,5 +1,7 @@
 # OpenButler
 
+![OpenButler](assets/openbutler-banner.png)
+
 **A butler for everyone.** It runs your tasks
 and automations on your own machines, inside boundaries you control,
 reachable from any device you're on.
