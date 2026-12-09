@@ -1,6 +1,6 @@
 # OpenButler
 
-**Chatbots talk. Coding tools code. OpenButler works.** It runs your tasks
+**A butler for everyone.** It runs your tasks
 and automations on your own machines, inside boundaries you control,
 reachable from any device you're on.
 
