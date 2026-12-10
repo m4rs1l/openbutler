@@ -2,6 +2,8 @@
 
 ![OpenButler](assets/openbutler-banner.png)
 
+![Stars](https://img.shields.io/github/stars/m4rs1l/openbutler?style=flat) ![Language](https://img.shields.io/github/languages/top/m4rs1l/openbutler?style=flat)
+
 **A butler for everyone.** It runs your tasks
 and automations on your own machines, inside boundaries you control,
 reachable from any device you're on.
