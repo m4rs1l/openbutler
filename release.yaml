@@ -6,4 +6,4 @@ components:
     tag: v0.1.0
   cli:
     repo: m4rs1l/openbutler-cli
-    tag: v0.0.20
+    tag: v0.0.21
