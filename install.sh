@@ -1,5 +1,6 @@
 #!/bin/sh
-# OpenButler installer for Linux and macOS: the daemon and the CLI together.
+# OpenButler installer for Linux and macOS: the daemon, the CLI and
+# the executor together.
 #
 #   curl -fsSL https://raw.githubusercontent.com/m4rs1l/openbutler/main/install.sh | sh -s -- [options]
 #
@@ -27,6 +28,7 @@ set -eu
 
 APP="openbutlerd"
 CLI="openbutler"
+EXECUTOR="openbutler-executor"
 REPO="${OPENBUTLER_REPO:-m4rs1l/openbutler}"
 ROOT="${OPENBUTLER_INSTALL_DIR:-$HOME/.openbutler}"
 BIN="$ROOT/bin"
@@ -46,7 +48,7 @@ usage() {
 Usage: install.sh [--version <YYYY.M.D>] [--prefix <dir>] [--no-modify-path] [--quiet]
                   [--native | --docker]
 
-Installs OpenButler — the daemon and the CLI — from this repository's
+Installs OpenButler — the daemon, the CLI and the executor — from this repository's
 releases. The boundary shape (docker / native sandbox / approval gate) is
 detected automatically; --native and --docker only override that choice.
 EOF
@@ -119,7 +121,7 @@ fi
 
 asset="$CLI-$version-$asset_arch.tar.gz"
 
-if [ -f "$MARKER" ] && [ -x "$BIN/$APP" ] && [ -x "$BIN/$CLI" ] && [ -f "$BIN/sidecar/dist/entry.js" ]; then
+if [ -f "$MARKER" ] && [ -x "$BIN/$APP" ] && [ -x "$BIN/$CLI" ] && [ -x "$BIN/$EXECUTOR" ] && [ -f "$BIN/sidecar/dist/entry.js" ]; then
   installed="$(sed -n 's/^version=//p' "$MARKER" | head -1)"
   if [ "$installed" = "$version" ]; then
     say "openbutler $version is already installed at $BIN/$APP; nothing to do."
@@ -174,6 +176,9 @@ trap 'rm -rf "$tmp"' EXIT INT TERM
 if command -v pgrep >/dev/null 2>&1 && pgrep -f "^$BIN/$APP( |$)" >/dev/null 2>&1; then
   die "$APP is running from this prefix; stop it first, then run this installer again."
 fi
+if command -v pgrep >/dev/null 2>&1 && pgrep -f "^$BIN/$EXECUTOR( |$)" >/dev/null 2>&1; then
+  die "$EXECUTOR is running from this prefix; stop it first (openbutler executor stop), then run this installer again."
+fi
 
 base="https://github.com/$REPO/releases/download/v$version"
 download "$base/$asset" "$tmp/$asset"
@@ -198,6 +203,25 @@ tar -xzf "$tmp/$asset" -C "$tmp"
 
 install -m 0755 "$stage/$APP" "$BIN/$APP"
 install -m 0755 "$stage/$CLI" "$BIN/$CLI"
+# Executor provisioning (packaging spec section 3): install when
+# absent or older than the bundle, keep when equal or newer — an
+# installer never downgrades the machine's executor.
+staged_executor_version="$("$stage/$EXECUTOR" --version 2>/dev/null | awk '{print $NF}')"
+install_executor=yes
+if [ -x "$BIN/$EXECUTOR" ]; then
+  installed_executor_version="$("$BIN/$EXECUTOR" --version 2>/dev/null | awk '{print $NF}')"
+  if [ -n "$installed_executor_version" ] && [ -n "$staged_executor_version" ]; then
+    installed_num="$(printf '%s' "$installed_executor_version" | awk -F. '{printf "%03d%03d%03d", $1, $2, $3}')"
+    staged_num="$(printf '%s' "$staged_executor_version" | awk -F. '{printf "%03d%03d%03d", $1, $2, $3}')"
+    if [ "$installed_num" -ge "$staged_num" ]; then
+      install_executor=no
+      say "keeping installed executor $installed_executor_version (bundle has $staged_executor_version)"
+    fi
+  fi
+fi
+if [ "$install_executor" = yes ]; then
+  install -m 0755 "$stage/$EXECUTOR" "$BIN/$EXECUTOR"
+fi
 rm -rf "$BIN/sidecar" "$BIN/node"
 cp -R "$stage/sidecar" "$BIN/sidecar"
 cp -R "$stage/node" "$BIN/node"
@@ -214,6 +238,11 @@ reported_cli="$("$BIN/$CLI" --version 2>/dev/null || true)"
 case "$reported_cli" in
   *"$CLI"*) ;;
   *) die "the installed CLI does not run (it said: ${reported_cli:-nothing})." ;;
+esac
+reported_executor="$("$BIN/$EXECUTOR" --version 2>/dev/null || true)"
+case "$reported_executor" in
+  *"$EXECUTOR"*) ;;
+  *) die "the installed executor does not run (it said: ${reported_executor:-nothing})." ;;
 esac
 
 {
@@ -246,7 +275,7 @@ if [ "$modify_path" = "yes" ]; then
   fi
 fi
 
-say "openbutler $version installed: $BIN/$APP and $BIN/$CLI"
+say "openbutler $version installed: $BIN/$APP, $BIN/$CLI and $BIN/$EXECUTOR"
 
 # The boundary shape, decided once here and never re-probed at call
 # time: docker when the engine answers, else the platform's native

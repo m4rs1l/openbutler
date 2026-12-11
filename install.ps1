@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-  OpenButler installer for Windows: the daemon and the CLI together.
+  OpenButler installer for Windows: the daemon, the CLI and the executor together.
 
 .DESCRIPTION
   irm https://raw.githubusercontent.com/m4rs1l/openbutler/main/install.ps1 -OutFile $env:TEMP\openbutler-install.ps1
   & $env:TEMP\openbutler-install.ps1 [-Version <YYYY.M.D>] [-Prefix <dir>] [-NoModifyPath] [-Quiet] [-Shape <docker|native>]
 
-  The bundle carries the daemon, the CLI, the bundled sidecar and the Node
+  The bundle carries the daemon, the CLI, the executor, the bundled sidecar and the Node
   runtime it runs on; all of it lands beside the binaries, which is where
   the daemon looks for them. Component installs (daemon alone, or a chosen
   version of either) stay available from each component's own repository.
@@ -29,6 +29,7 @@ $ErrorActionPreference = "Stop"
 
 $App = "openbutlerd"
 $Cli = "openbutler"
+$Executor = "openbutler-executor"
 $Repo = if ($env:OPENBUTLER_REPO) { $env:OPENBUTLER_REPO } else { "m4rs1l/openbutler" }
 $Root = if ($Prefix) { $Prefix } elseif ($env:OPENBUTLER_INSTALL_DIR) { $env:OPENBUTLER_INSTALL_DIR } else { Join-Path $env:USERPROFILE ".openbutler" }
 $Bin = Join-Path $Root "bin"
@@ -91,7 +92,7 @@ function Download([string]$Url, [string]$Path, [string]$Name) {
 if (-not $Version) { $Version = Get-LatestVersion } else { $Version = $Version -replace '^v', '' }
 $Asset = "$Cli-$Version-windows-amd64.zip"
 
-if ((Test-Path $Marker) -and (Test-Path (Join-Path $Bin "$App.exe")) -and (Test-Path (Join-Path $Bin "$Cli.exe")) -and (Test-Path (Join-Path $Bin "sidecar\dist\entry.js"))) {
+if ((Test-Path $Marker) -and (Test-Path (Join-Path $Bin "$App.exe")) -and (Test-Path (Join-Path $Bin "$Cli.exe")) -and (Test-Path (Join-Path $Bin "$Executor.exe")) -and (Test-Path (Join-Path $Bin "sidecar\dist\entry.js"))) {
     $installed = (Get-Content $Marker | Where-Object { $_ -like "version=*" } | Select-Object -First 1) -replace '^version=', ''
     if ($installed -eq $Version) {
         Say "openbutler $Version is already installed at $(Join-Path $Bin "$App.exe"); nothing to do."
@@ -106,6 +107,14 @@ $running = @(Get-Process -Name $App -ErrorAction SilentlyContinue | Where-Object
 })
 if ($running.Count -gt 0) {
     Die "$App is running from this prefix (pid $($running[0].Id)); stop it first, then run this installer again."
+}
+$executorRunning = @(Get-Process -Name $Executor -ErrorAction SilentlyContinue | Where-Object {
+    $path = $null
+    try { $path = $_.Path } catch { }
+    $path -and $path.StartsWith($Bin, [StringComparison]::OrdinalIgnoreCase)
+})
+if ($executorRunning.Count -gt 0) {
+    Die "$Executor is running from this prefix (pid $($executorRunning[0].Id)); stop it first (openbutler executor stop), then run this installer again."
 }
 
 $base = "https://github.com/$Repo/releases/download/v$Version"
@@ -131,6 +140,23 @@ try {
     New-Item -ItemType Directory -Force -Path $Bin | Out-Null
     Copy-Item (Join-Path $stage "$App.exe") (Join-Path $Bin "$App.exe") -Force
     Copy-Item (Join-Path $stage "$Cli.exe") (Join-Path $Bin "$Cli.exe") -Force
+    # Executor provisioning (packaging spec section 3): install when
+    # absent or older than the bundle, keep when equal or newer — an
+    # installer never downgrades the machine's executor.
+    $stagedExecutor = Join-Path $stage "$Executor.exe"
+    $installedExecutor = Join-Path $Bin "$Executor.exe"
+    $installExecutor = $true
+    if (Test-Path $installedExecutor) {
+        $stagedVer = (((& $stagedExecutor --version 2>&1 | Out-String).Trim()) -split '\s+')[-1]
+        $installedVer = (((& $installedExecutor --version 2>&1 | Out-String).Trim()) -split '\s+')[-1]
+        try {
+            if ([version]$installedVer -ge [version]$stagedVer) {
+                $installExecutor = $false
+                Say "keeping installed executor $installedVer (bundle has $stagedVer)"
+            }
+        } catch { }
+    }
+    if ($installExecutor) { Copy-Item $stagedExecutor $installedExecutor -Force }
     foreach ($dir in @("sidecar", "node")) {
         $target = Join-Path $Bin $dir
         if (Test-Path $target) { Remove-Item -Recurse -Force $target }
@@ -147,6 +173,10 @@ try {
     $reportedCli = (& (Join-Path $Bin "$Cli.exe") --version 2>&1 | Out-String).Trim()
     if ($reportedCli -notmatch [regex]::Escape($Cli)) {
         Die "the installed CLI does not run (it said: $reportedCli)."
+    }
+    $reportedExecutor = (& (Join-Path $Bin "$Executor.exe") --version 2>&1 | Out-String).Trim()
+    if ($reportedExecutor -notmatch [regex]::Escape($Executor)) {
+        Die "the installed executor does not run (it said: $reportedExecutor)."
     }
 
     @(
@@ -166,7 +196,7 @@ try {
         }
     }
 
-    Say "openbutler $Version installed: $(Join-Path $Bin "$App.exe") and $(Join-Path $Bin "$Cli.exe")"
+    Say "openbutler $Version installed: $(Join-Path $Bin "$App.exe"), $(Join-Path $Bin "$Cli.exe") and $(Join-Path $Bin "$Executor.exe")"
 
     # The boundary shape, decided once here and never re-probed at call
     # time: docker when the engine answers, else MXC's Windows build,
