@@ -43,6 +43,18 @@ forced_shape=""
 say() { [ -n "$quiet" ] || printf '%s\n' "$*"; }
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
+# Install lock: two installers racing on one prefix serialize here;
+# the loser re-probes after acquiring and skips work already done.
+LOCK="$ROOT/.install-lock"
+mkdir -p "$ROOT"
+lock_tries=0
+until mkdir "$LOCK" 2>/dev/null; do
+  lock_tries=$((lock_tries + 1))
+  [ "$lock_tries" -gt 60 ] && die "another installer is running (lock $LOCK); try again in a moment."
+  sleep 1
+done
+trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+
 usage() {
   cat <<'EOF'
 Usage: install.sh [--version <YYYY.M.D>] [--prefix <dir>] [--no-modify-path] [--quiet]
@@ -171,7 +183,7 @@ download() { # url, output
 }
 
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT INT TERM
+trap 'rm -rf "$tmp"; rmdir "$LOCK" 2>/dev/null || true' EXIT INT TERM
 
 if command -v pgrep >/dev/null 2>&1 && pgrep -f "^$BIN/$APP( |$)" >/dev/null 2>&1; then
   die "$APP is running from this prefix; stop it first, then run this installer again."
@@ -220,7 +232,8 @@ if [ -x "$BIN/$EXECUTOR" ]; then
   fi
 fi
 if [ "$install_executor" = yes ]; then
-  install -m 0755 "$stage/$EXECUTOR" "$BIN/$EXECUTOR"
+  install -m 0755 "$stage/$EXECUTOR" "$BIN/.openbutler-executor.new"
+  mv -f "$BIN/.openbutler-executor.new" "$BIN/$EXECUTOR"
 fi
 rm -rf "$BIN/sidecar" "$BIN/node"
 cp -R "$stage/sidecar" "$BIN/sidecar"
@@ -306,5 +319,17 @@ say "Use it right now with: $BIN/$CLI"
 if [ "$modify_path" = "yes" ]; then
   say "Open a new terminal (or source your profile) so openbutler is on PATH."
 fi
+# Registration and first start come from the binary itself: --enable
+# writes the sign-in entry; the serve starts now only when this
+# machine already signed in (login starts it otherwise).
+if ! "$BIN/$EXECUTOR" --enable; then
+  die "the executor could not register its sign-in entry."
+fi
+say "executor registered to start at sign-in."
+if [ -f "$DATA_DIR/credential.json" ]; then
+  OPENBUTLER_DATA_DIR="$DATA_DIR" nohup "$BIN/$EXECUTOR" >/dev/null 2>&1 &
+  say "executor started (it also starts at sign-in)."
+fi
+
 say "The CLI is included; create this machine's account with: openbutler user add <username>"
 say "No connect is needed on this machine: local commands reach the daemon over its pipe."

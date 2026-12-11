@@ -92,10 +92,22 @@ function Download([string]$Url, [string]$Path, [string]$Name) {
 if (-not $Version) { $Version = Get-LatestVersion } else { $Version = $Version -replace '^v', '' }
 $Asset = "$Cli-$Version-windows-amd64.zip"
 
+# Install lock: two installers racing on one prefix serialize here;
+# the loser re-probes after acquiring and skips work already done.
+$lockDir = Join-Path $Root ".install-lock"
+New-Item -ItemType Directory -Force -Path $Root | Out-Null
+$lockTries = 0
+while (-not (New-Item -ItemType Directory $lockDir -ErrorAction SilentlyContinue)) {
+    $lockTries++
+    if ($lockTries -gt 60) { Die "another installer is running (lock $lockDir); try again in a moment." }
+    Start-Sleep -Seconds 1
+}
+
 if ((Test-Path $Marker) -and (Test-Path (Join-Path $Bin "$App.exe")) -and (Test-Path (Join-Path $Bin "$Cli.exe")) -and (Test-Path (Join-Path $Bin "$Executor.exe")) -and (Test-Path (Join-Path $Bin "sidecar\dist\entry.js"))) {
     $installed = (Get-Content $Marker | Where-Object { $_ -like "version=*" } | Select-Object -First 1) -replace '^version=', ''
     if ($installed -eq $Version) {
         Say "openbutler $Version is already installed at $(Join-Path $Bin "$App.exe"); nothing to do."
+        Remove-Item -Recurse -Force $lockDir -ErrorAction SilentlyContinue
         exit 0
     }
 }
@@ -154,9 +166,12 @@ try {
                 $installExecutor = $false
                 Say "keeping installed executor $installedVer (bundle has $stagedVer)"
             }
-        } catch { }
+        } catch { $installExecutor = $false; Say "keeping installed executor (its version could not be compared)" }
     }
-    if ($installExecutor) { Copy-Item $stagedExecutor $installedExecutor -Force }
+    if ($installExecutor) {
+        Copy-Item $stagedExecutor (Join-Path $Bin ".openbutler-executor.new") -Force
+        Move-Item -Force (Join-Path $Bin ".openbutler-executor.new") $installedExecutor
+    }
     foreach ($dir in @("sidecar", "node")) {
         $target = Join-Path $Bin $dir
         if (Test-Path $target) { Remove-Item -Recurse -Force $target }
@@ -235,7 +250,19 @@ try {
     if (-not $NoModifyPath) {
         Say "Restart the terminal so the updated PATH applies."
     }
+    # Registration and first start come from the binary itself:
+    # --enable writes the sign-in entry; the serve starts now only
+    # when this machine already signed in (login starts it otherwise).
+    & (Join-Path $Bin "$Executor.exe") --enable
+    if ($LASTEXITCODE -ne 0) { Die "the executor could not register its sign-in entry." }
+    Say "executor registered to start at sign-in."
+    if (Test-Path (Join-Path $dataDir "credential.json")) {
+        Start-Process (Join-Path $Bin "$Executor.exe") -WindowStyle Hidden
+        Say "executor started (it also starts at sign-in)."
+    }
+
     Say "The CLI is included; create the account with: openbutler user add <username>"
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force $lockDir -ErrorAction SilentlyContinue
 }
