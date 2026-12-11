@@ -14,7 +14,7 @@ and the same memory.
 
 ## Install
 
-One command installs the daemon and the CLI (Linux or macOS):
+One command installs the daemon, the CLI and the executor (Linux or macOS):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/m4rs1l/openbutler/main/install.sh | sh
@@ -30,6 +30,13 @@ The installer verifies the download against `SHA256SUMS` and records the
 execution boundary once (docker when the engine is running, the OS-native
 sandbox where one exists, otherwise an approval gate).
 
+The production shape is three parts: the daemon on your server, the
+executor on each machine whose folders the agent works in, and clients on
+any device. Every installer places the executor in the same bin directory
+(never downgrading a newer installed copy) and the executor registers
+itself to start at sign-in. `openbutler executor status` tells you whether
+this machine's executor is running.
+
 Any single component can also be installed straight from its own
 repository at a chosen version.
 
@@ -37,6 +44,9 @@ repository at a chosen version.
 
 - [openbutler-daemon](https://github.com/m4rs1l/openbutler-daemon) - the
   host: sessions, the agent loop, tool execution, sandboxes, and the API.
+- `openbutler-executor` (ships from the daemon repository) - the
+  per-machine agent that runs tool calls on the machine holding the
+  workspace, inside that machine's OS-native sandbox where one exists.
 - [openbutler-cli](https://github.com/m4rs1l/openbutler-cli) - the
   terminal client.
 - [openbutler-protocol](https://github.com/m4rs1l/openbutler-protocol) -
