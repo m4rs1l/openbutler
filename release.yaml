@@ -3,7 +3,7 @@
 components:
   daemon:
     repo: m4rs1l/openbutler-daemon
-    tag: v0.1.0
+    tag: v0.1.2
   cli:
     repo: m4rs1l/openbutler-cli
-    tag: v0.0.21
+    tag: v0.0.24
