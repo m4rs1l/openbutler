@@ -46,9 +46,11 @@ jobs:
           daemon_tag="$(grep -A3 '^  daemon:' release.yaml | awk '/tag:/{print $2; exit}')"
           cli_repo="$(grep -A3 '^  cli:' release.yaml | awk '/repo:/{print $2; exit}')"
           cli_tag="$(grep -A3 '^  cli:' release.yaml | awk '/tag:/{print $2; exit}')"
-          for value in "$daemon_repo" "$daemon_tag" "$cli_repo" "$cli_tag"; do
+          executor_repo="$(grep -A3 '^  executor:' release.yaml | awk '/repo:/{print $2; exit}')"
+          executor_tag="$(grep -A3 '^  executor:' release.yaml | awk '/tag:/{print $2; exit}')"
+          for value in "$daemon_repo" "$daemon_tag" "$cli_repo" "$cli_tag" "$executor_repo" "$executor_tag"; do
             if [ -z "$value" ]; then
-              echo "release.yaml is missing a pin (daemon/cli repo and tag are all required)" >&2
+              echo "release.yaml is missing a pin (daemon/cli/executor repo and tag are all required)" >&2
               exit 1
             fi
           done
@@ -57,6 +59,8 @@ jobs:
             echo "daemon_tag=$daemon_tag"
             echo "cli_repo=$cli_repo"
             echo "cli_tag=$cli_tag"
+            echo "executor_repo=$executor_repo"
+            echo "executor_tag=$executor_tag"
           } >> "$GITHUB_OUTPUT"
 
       - name: Fetch, verify and merge the component assets
@@ -67,10 +71,13 @@ jobs:
           DAEMON_TAG: ${{ steps.pin.outputs.daemon_tag }}
           CLI_REPO: ${{ steps.pin.outputs.cli_repo }}
           CLI_TAG: ${{ steps.pin.outputs.cli_tag }}
+          EXECUTOR_REPO: ${{ steps.pin.outputs.executor_repo }}
+          EXECUTOR_TAG: ${{ steps.pin.outputs.executor_tag }}
         run: |
           set -eu
           dver="${DAEMON_TAG#v}"
           cver="${CLI_TAG#v}"
+          ever="${EXECUTOR_TAG#v}"
           mkdir -p fetch stage out
           cd fetch
 
@@ -78,6 +85,8 @@ jobs:
             "https://github.com/$DAEMON_REPO/releases/download/$DAEMON_TAG/SHA256SUMS"
           curl -fsSL -o cli.SHA256SUMS \
             "https://github.com/$CLI_REPO/releases/download/$CLI_TAG/SHA256SUMS"
+          curl -fsSL -o executor.SHA256SUMS \
+            "https://github.com/$EXECUTOR_REPO/releases/download/$EXECUTOR_TAG/SHA256SUMS"
 
           for platform in linux-amd64 linux-arm64 windows-amd64; do
             case "$platform" in
@@ -86,16 +95,20 @@ jobs:
             esac
             d_asset="openbutlerd-$dver-$platform.$ext"
             c_asset="openbutler-$cver-$platform.$ext"
+            e_asset="openbutler-executor-$ever-$platform.tar.gz"
 
             curl -fsSL -o "$d_asset" \
               "https://github.com/$DAEMON_REPO/releases/download/$DAEMON_TAG/$d_asset"
             curl -fsSL -o "$c_asset" \
               "https://github.com/$CLI_REPO/releases/download/$CLI_TAG/$c_asset"
+            curl -fsSL -o "$e_asset" \
+              "https://github.com/$EXECUTOR_REPO/releases/download/$EXECUTOR_TAG/$e_asset"
 
             # Each component's own checksum file must cover what we fetched;
             # an asset missing from it fails the grep and stops the run.
             grep " $d_asset\$" daemon.SHA256SUMS | sha256sum -c -
             grep " $c_asset\$" cli.SHA256SUMS | sha256sum -c -
+            grep " $e_asset\$" executor.SHA256SUMS | sha256sum -c -
 
             rm -rf dx cx
             mkdir dx cx
@@ -127,6 +140,12 @@ jobs:
               cp "$c_stage/openbutler" "../stage/$bundle/"
             fi
 
+            # The executor ships standalone since the daemon stopped bundling it.
+            rm -rf ex
+            mkdir ex
+            tar -xzf "$e_asset" -C ex
+            cp "$(find ex -name 'openbutler-executor*' -type f | head -1)" "../stage/$bundle/"
+
             # Ship both licences explicitly: the umbrella and the daemon are
             # Apache-2.0, the cli is MIT.
             cp "$GITHUB_WORKSPACE/LICENSE" "../stage/$bundle/LICENSE"
@@ -153,6 +172,7 @@ jobs:
           VERSION: ${{ steps.ver.outputs.version }}
           DAEMON_TAG: ${{ steps.pin.outputs.daemon_tag }}
           CLI_TAG: ${{ steps.pin.outputs.cli_tag }}
+          EXECUTOR_TAG: ${{ steps.pin.outputs.executor_tag }}
         run: |
           set -eu
           cd out
@@ -161,6 +181,6 @@ jobs:
           else
             gh release create "v$VERSION" --repo m4rs1l/openbutler \
               --title "openbutler $VERSION" \
-              --notes "Daemon $DAEMON_TAG and cli $CLI_TAG — the tested pair pinned in release.yaml." \
+              --notes "Daemon $DAEMON_TAG, cli $CLI_TAG and executor $EXECUTOR_TAG — the tested set pinned in release.yaml." \
               ./*
           fi

@@ -1,9 +1,12 @@
-# The tested pair the umbrella ships. A bump to either component is a
+# The tested set the umbrella ships. A bump to any component is a
 # PR here: the umbrella assembles, tests and releases exactly this set.
 components:
   daemon:
     repo: m4rs1l/openbutler-daemon
-    tag: v0.1.3
+    tag: v0.2.2
   cli:
     repo: m4rs1l/openbutler-cli
-    tag: v0.0.25
+    tag: v0.0.26
+  executor:
+    repo: m4rs1l/openbutler-executor
+    tag: v0.1.1
