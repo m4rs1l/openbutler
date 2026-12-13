@@ -4,6 +4,12 @@
 
 ![Stars](https://img.shields.io/github/stars/m4rs1l/openbutler?style=flat) ![Language](https://img.shields.io/github/languages/top/m4rs1l/openbutler?style=flat) ![License](https://img.shields.io/github/license/m4rs1l/openbutler?style=flat)
 
+> [!WARNING]
+> **Pre-release: not ready for use.** The OpenButler ecosystem is not
+> ready yet. The product is not usable in its current state, and no
+> feature is guaranteed to work. Work on a stable release is in
+> progress, and it will be published soon.
+
 **A butler for everyone.** It runs your tasks
 and automations on your own machines, inside boundaries you control,
 reachable from any device you're on.
