@@ -12,7 +12,7 @@ components:
     tag: v0.1.3
   protocol:
     repo: m4rs1l/openbutler-protocol
-    tag: v0.2.0
+    tag: v0.1.4
     # Minimum updater engine (openbutler-update crate) that may consume a
     # manifest, and the release key that signs it. The public keys live in
     # the binaries and installers; the seed lives only in CI secrets.
