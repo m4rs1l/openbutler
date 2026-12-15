@@ -20,7 +20,7 @@ and the same memory.
 
 ## Install
 
-One command installs the daemon, the CLI and the executor (Linux or macOS):
+One command installs the daemon, the CLI and the executor (Linux):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/m4rs1l/openbutler/main/install.sh | sh
@@ -32,9 +32,11 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/m4rs1l/openbutler/main/install.ps1 | iex
 ```
 
-The installer verifies the download against `SHA256SUMS` and records the
-execution boundary once (docker when the engine is running, the OS-native
-sandbox where one exists, otherwise an approval gate).
+The installer verifies the signed release manifest (Ed25519, key pinned in
+the installer) and the download against the hashes inside it, records
+`install.json` for the updater, and records the execution boundary once
+(docker when the engine is running, the OS-native sandbox where one exists,
+otherwise an approval gate). macOS install sets are not published yet.
 
 The production shape is three parts: the daemon on your server, the
 executor on each machine whose folders the agent works in, and clients on

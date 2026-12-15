@@ -1,9 +1,15 @@
 name: release
 
-# The umbrella release. release.yaml pins the daemon and cli pair; this
-# workflow downloads exactly those assets, verifies both components'
-# checksums, merges them into one bundle per platform and publishes it.
-# A tag push (v2026.12.9) or a manual run with the same version does it.
+# The umbrella release. release.yaml pins the tested component set; this
+# workflow downloads exactly those assets, verifies each component's
+# checksums, merges them into one install bundle per platform, cuts
+# binary-only update payloads, generates and signs release-manifest.json,
+# uploads everything to a DRAFT release, verifies the draft contract
+# (signature, hashes, declared entries for every target), and only then
+# publishes. A tag push (v2026.12.9) or a manual run with the same
+# version does it. Signing requires the OPENBUTLER_RELEASE_SIGNING_SEED_HEX
+# repository secret (32-byte hex seed); the matching public key is pinned
+# below and embedded in the binaries and installers.
 
 on:
   push:
@@ -22,6 +28,8 @@ permissions:
 jobs:
   assemble:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -48,9 +56,13 @@ jobs:
           cli_tag="$(grep -A3 '^  cli:' release.yaml | awk '/tag:/{print $2; exit}')"
           executor_repo="$(grep -A3 '^  executor:' release.yaml | awk '/repo:/{print $2; exit}')"
           executor_tag="$(grep -A3 '^  executor:' release.yaml | awk '/tag:/{print $2; exit}')"
-          for value in "$daemon_repo" "$daemon_tag" "$cli_repo" "$cli_tag" "$executor_repo" "$executor_tag"; do
+          protocol_repo="$(grep -A6 '^  protocol:' release.yaml | awk '/repo:/{print $2; exit}')"
+          protocol_tag="$(grep -A6 '^  protocol:' release.yaml | awk '/tag:/{print $2; exit}')"
+          updater_version="$(grep -A6 '^  protocol:' release.yaml | awk '/updater:/{print $2; exit}' | tr -d '"')"
+          key_id="$(grep -A6 '^  protocol:' release.yaml | awk '/key_id:/{print $2; exit}')"
+          for value in "$daemon_repo" "$daemon_tag" "$cli_repo" "$cli_tag" "$executor_repo" "$executor_tag" "$protocol_repo" "$protocol_tag" "$updater_version" "$key_id"; do
             if [ -z "$value" ]; then
-              echo "release.yaml is missing a pin (daemon/cli/executor repo and tag are all required)" >&2
+              echo "release.yaml is missing a pin (daemon/cli/executor/protocol repo and tag, updater and key_id are all required)" >&2
               exit 1
             fi
           done
@@ -61,6 +73,10 @@ jobs:
             echo "cli_tag=$cli_tag"
             echo "executor_repo=$executor_repo"
             echo "executor_tag=$executor_tag"
+            echo "protocol_repo=$protocol_repo"
+            echo "protocol_tag=$protocol_tag"
+            echo "updater_version=$updater_version"
+            echo "key_id=$key_id"
           } >> "$GITHUB_OUTPUT"
 
       - name: Fetch, verify and merge the component assets
@@ -159,6 +175,16 @@ jobs:
             else
               tar -czf "../out/$bundle.tar.gz" "$bundle"
             fi
+            # Minimal update payloads: one binary per component archive, the
+            # same tar.gz shape on every platform. The manifest declares
+            # each entry; updaters never reconstruct a name.
+            case "$platform" in
+              windows-*) exe=.exe ;;
+              *) exe="" ;;
+            esac
+            tar -czf "../out/openbutlerd-$dver-$platform-update.tar.gz" -C "$bundle" "openbutlerd$exe"
+            tar -czf "../out/openbutler-$cver-$platform-update.tar.gz" -C "$bundle" "openbutler$exe"
+            tar -czf "../out/openbutler-executor-$ever-$platform-update.tar.gz" -C "$bundle" "openbutler-executor$exe"
             cd ../fetch
           done
 
@@ -166,7 +192,61 @@ jobs:
           sha256sum openbutler-* > SHA256SUMS
           cat SHA256SUMS
 
-      - name: Publish the release
+      - name: Check out the manifest tool at the pinned protocol revision
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.pin.outputs.protocol_repo }}
+          ref: ${{ steps.pin.outputs.protocol_tag }}
+          path: protocol-tool
+
+      - name: Build the manifest tool
+        run: |
+          rustup show
+          cargo build --release --manifest-path protocol-tool/crates/openbutler-update/Cargo.toml --bin openbutler-release-contract
+
+      - name: Generate and sign the release manifest
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          DAEMON_TAG: ${{ steps.pin.outputs.daemon_tag }}
+          CLI_TAG: ${{ steps.pin.outputs.cli_tag }}
+          EXECUTOR_TAG: ${{ steps.pin.outputs.executor_tag }}
+          PROTOCOL_TAG: ${{ steps.pin.outputs.protocol_tag }}
+          UPDATER_VERSION: ${{ steps.pin.outputs.updater_version }}
+          KEY_ID: ${{ steps.pin.outputs.key_id }}
+          SIGNING_SEED: ${{ secrets.OPENBUTLER_RELEASE_SIGNING_SEED_HEX }}
+          # Public half of the release key (release-2026-a). The seed lives
+          # only in the repository secret; a mismatch refuses the release.
+          RELEASE_PUBKEY_HEX: "8677b28ce61bcb62910b0551f2af41d10d9882b24d8371cd5605cc36ada9b1aa"
+        run: |
+          set -eu
+          if [ -z "$SIGNING_SEED" ]; then
+            echo "::error::OPENBUTLER_RELEASE_SIGNING_SEED_HEX secret is not set (openssl rand -hex 32)" >&2
+            exit 1
+          fi
+          tool="$GITHUB_WORKSPACE/protocol-tool/target/release/openbutler-release-contract"
+          derived="$("$tool" pubkey --seed-hex "$SIGNING_SEED")"
+          if [ "$derived" != "$RELEASE_PUBKEY_HEX" ]; then
+            echo "::error::signing seed derives pubkey $derived, expected the pinned release key $RELEASE_PUBKEY_HEX" >&2
+            exit 1
+          fi
+          python3 scripts/release-manifest.py \
+            --version "$VERSION" \
+            --base-url "https://github.com/m4rs1l/openbutler/releases/download/v$VERSION" \
+            --assets-dir out \
+            --daemon "$DAEMON_TAG" --cli "$CLI_TAG" --executor "$EXECUTOR_TAG" \
+            --protocol-min "$PROTOCOL_TAG" --protocol-max "$PROTOCOL_TAG" \
+            --min-updater "$UPDATER_VERSION" --key-id "$KEY_ID" \
+            --out out/release-manifest.json
+          "$tool" sign --seed-hex "$SIGNING_SEED" \
+            --input out/release-manifest.json --output out/release-manifest.sig
+          # Fast local contract pass; the contract job re-verifies the draft.
+          "$tool" check \
+            --manifest out/release-manifest.json \
+            --signature out/release-manifest.sig \
+            --pubkey "$KEY_ID:$RELEASE_PUBKEY_HEX" \
+            --dir out
+
+      - name: Upload the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.ver.outputs.version }}
@@ -176,11 +256,70 @@ jobs:
         run: |
           set -eu
           cd out
+          notes="Daemon $DAEMON_TAG, cli $CLI_TAG and executor $EXECUTOR_TAG — the tested set pinned in release.yaml."
           if gh release view "v$VERSION" --repo m4rs1l/openbutler >/dev/null 2>&1; then
+            is_draft="$(gh release view "v$VERSION" --repo m4rs1l/openbutler --json isDraft -q .isDraft)"
+            if [ "$is_draft" != "true" ]; then
+              echo "::error::release v$VERSION is already published; refusing to overwrite it (bump the version)" >&2
+              exit 1
+            fi
             gh release upload "v$VERSION" --repo m4rs1l/openbutler ./* --clobber
           else
             gh release create "v$VERSION" --repo m4rs1l/openbutler \
-              --title "openbutler $VERSION" \
-              --notes "Daemon $DAEMON_TAG, cli $CLI_TAG and executor $EXECUTOR_TAG — the tested set pinned in release.yaml." \
+              --title "openbutler $VERSION" --notes "$notes" --draft \
               ./*
           fi
+
+  # The contract gate: download the draft exactly as published, verify the
+  # manifest signature and every target's assets against it. A red contract
+  # keeps the release in draft; nothing publishes unverified.
+  contract:
+    name: release contract
+    needs: assemble
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the protocol pin
+        id: pin
+        run: |
+          protocol_repo="$(grep -A6 '^  protocol:' release.yaml | awk '/repo:/{print $2; exit}')"
+          protocol_tag="$(grep -A6 '^  protocol:' release.yaml | awk '/tag:/{print $2; exit}')"
+          key_id="$(grep -A6 '^  protocol:' release.yaml | awk '/key_id:/{print $2; exit}')"
+          { echo "protocol_repo=$protocol_repo"; echo "protocol_tag=$protocol_tag"; echo "key_id=$key_id"; } >> "$GITHUB_OUTPUT"
+      - name: Check out the manifest tool at the pinned protocol revision
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.pin.outputs.protocol_repo }}
+          ref: ${{ steps.pin.outputs.protocol_tag }}
+          path: protocol-tool
+      - name: Build the manifest tool
+        run: |
+          rustup show
+          cargo build --release --manifest-path protocol-tool/crates/openbutler-update/Cargo.toml --bin openbutler-release-contract
+      - name: Download the draft and verify the contract
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.assemble.outputs.version }}
+          KEY_ID: ${{ steps.pin.outputs.key_id }}
+          RELEASE_PUBKEY_HEX: "8677b28ce61bcb62910b0551f2af41d10d9882b24d8371cd5605cc36ada9b1aa"
+        run: |
+          set -eu
+          mkdir -p assets
+          gh release download "v$VERSION" --repo m4rs1l/openbutler --dir assets --pattern '*'
+          tool="$GITHUB_WORKSPACE/protocol-tool/target/release/openbutler-release-contract"
+          "$tool" check \
+            --manifest assets/release-manifest.json \
+            --signature assets/release-manifest.sig \
+            --pubkey "$KEY_ID:$RELEASE_PUBKEY_HEX" \
+            --dir assets
+
+  publish:
+    name: publish the release
+    needs: contract
+    runs-on: ubuntu-latest
+    steps:
+      - name: Undraft the verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.assemble.outputs.version }}
+        run: gh release edit "v$VERSION" --repo m4rs1l/openbutler --draft=false

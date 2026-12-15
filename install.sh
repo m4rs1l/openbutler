@@ -1,6 +1,8 @@
 #!/bin/sh
-# OpenButler installer for Linux and macOS: the daemon, the CLI and
-# the executor together.
+# OpenButler installer for Linux: the daemon, the CLI and the executor
+# together. macOS install sets are not published yet; the signed release
+# manifest is the only source of install assets, and a platform with no
+# manifest target refuses here instead of guessing a download.
 #
 #   curl -fsSL https://raw.githubusercontent.com/m4rs1l/openbutler/main/install.sh | sh -s -- [options]
 #
@@ -34,6 +36,11 @@ ROOT="${OPENBUTLER_INSTALL_DIR:-$HOME/.openbutler}"
 BIN="$ROOT/bin"
 MARKER="$ROOT/.installed-openbutler"
 DATA_DIR="${OPENBUTLER_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/openbutlerd}"
+
+# Release signing keys (public halves; the seed lives only in CI secrets).
+# The manifest signature is verified before anything else is trusted.
+RELEASE_PUBKEY_HEX="8677b28ce61bcb62910b0551f2af41d10d9882b24d8371cd5605cc36ada9b1aa"
+RELEASE_KEY_ID="release-2026-a"
 
 quiet=""
 modify_path="yes"
@@ -110,8 +117,8 @@ done
 
 case "$(uname -s)" in
   Linux) os_name="linux" ;;
-  Darwin) os_name="darwin" ;;
-  *) die "unsupported system: $(uname -s). This installer covers Linux and macOS." ;;
+  Darwin) die "macOS install sets are not published yet (the release manifest carries linux-amd64, linux-arm64 and windows-amd64 only)." ;;
+  *) die "unsupported system: $(uname -s). This installer covers Linux." ;;
 esac
 
 case "$(uname -m)" in
@@ -122,6 +129,8 @@ esac
 
 command -v curl >/dev/null 2>&1 || die "curl is required."
 command -v tar >/dev/null 2>&1 || die "tar is required."
+command -v python3 >/dev/null 2>&1 || die "python3 is required (reads the signed release manifest)."
+command -v openssl >/dev/null 2>&1 || die "openssl is required (verifies the release manifest signature)."
 
 api="https://api.github.com/repos/$REPO"
 if [ -n "$requested_version" ]; then
@@ -193,11 +202,28 @@ if command -v pgrep >/dev/null 2>&1 && pgrep -f "^$BIN/$EXECUTOR( |$)" >/dev/nul
 fi
 
 base="https://github.com/$REPO/releases/download/v$version"
-download "$base/$asset" "$tmp/$asset"
-download "$base/SHA256SUMS" "$tmp/SHA256SUMS"
+download "$base/release-manifest.json" "$tmp/release-manifest.json"
+download "$base/release-manifest.sig" "$tmp/release-manifest.sig"
 
-expected="$(awk -v name="$asset" '$2 == name { print $1 }' "$tmp/SHA256SUMS")"
-[ -n "$expected" ] || die "SHA256SUMS does not list $asset."
+# Trust first: verify the detached Ed25519 signature over the exact manifest
+# bytes with the pinned public key, before parsing or downloading anything.
+python3 -c 'import sys,binascii; key=binascii.unhexlify(sys.argv[1]); open(sys.argv[2],"wb").write(b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00"+key); open(sys.argv[3],"wb").write(binascii.unhexlify(open(sys.argv[4]).read().strip()))' \
+  "$RELEASE_PUBKEY_HEX" "$tmp/pub.der" "$tmp/sig.raw" "$tmp/release-manifest.sig" \
+  || die "could not decode the release signature."
+openssl pkeyutl -verify -pubin -inkey "$tmp/pub.der" -keyform DER -rawin \
+  -in "$tmp/release-manifest.json" -sigfile "$tmp/sig.raw" >/dev/null 2>&1 \
+  || die "release manifest signature verification failed ($RELEASE_KEY_ID); refusing to install."
+
+selection="$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); t=m["targets"].get(sys.argv[2]); sys.exit("no install set published for "+sys.argv[2]+" (published: "+", ".join(sorted(m["targets"]))+")") if t is None else print("\t".join([t["install"]["url"], t["install"]["sha256"], str(t["install"]["size"]), t["install"]["entry"]]))' "$tmp/release-manifest.json" "$asset_arch")" \
+  || die "no install set published for $asset_arch in release $version."
+asset_url="$(printf '%s' "$selection" | cut -f1)"
+expected="$(printf '%s' "$selection" | cut -f2)"
+expected_size="$(printf '%s' "$selection" | cut -f3)"
+asset="$(basename "$asset_url")"
+download "$asset_url" "$tmp/$asset"
+
+actual_size="$(wc -c < "$tmp/$asset" | tr -d ' ')"
+[ "$actual_size" = "$expected_size" ] || die "size mismatch for $asset (manifest declares $expected_size bytes, got $actual_size)."
 if command -v sha256sum >/dev/null 2>&1; then
   actual="$(sha256sum "$tmp/$asset" | awk '{print $1}')"
 else
@@ -263,6 +289,13 @@ esac
   printf 'asset=%s\n' "$asset_arch"
   printf 'installed_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > "$MARKER"
+
+# install.json is the updater's record of what this prefix runs: product
+# version, exact component versions and the target, straight from the
+# verified manifest.
+python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); json.dump({"product_version": m["version"], "components": m["components"], "target": sys.argv[2], "prefix": sys.argv[3]}, open(sys.argv[4], "w"), indent=2, sort_keys=True); open(sys.argv[4], "a").write("\n")' \
+  "$tmp/release-manifest.json" "$asset_arch" "$ROOT" "$ROOT/install.json" \
+  || die "could not write install.json."
 
 if [ "$modify_path" = "yes" ]; then
   line="export PATH=\"$BIN:\$PATH\"  # openbutler"

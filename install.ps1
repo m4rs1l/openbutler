@@ -30,6 +30,10 @@ $ErrorActionPreference = "Stop"
 $App = "openbutlerd"
 $Cli = "openbutler"
 $Executor = "openbutler-executor"
+# Release signing keys (public halves; the seed lives only in CI secrets).
+# The manifest signature is verified before anything else is trusted.
+$ReleasePubkeyHex = "8677b28ce61bcb62910b0551f2af41d10d9882b24d8371cd5605cc36ada9b1aa"
+$ReleaseKeyId = "release-2026-a"
 $Repo = if ($env:OPENBUTLER_REPO) { $env:OPENBUTLER_REPO } else { "m4rs1l/openbutler" }
 $Root = if ($Prefix) { $Prefix } elseif ($env:OPENBUTLER_INSTALL_DIR) { $env:OPENBUTLER_INSTALL_DIR } else { Join-Path $env:USERPROFILE ".openbutler" }
 $Bin = Join-Path $Root "bin"
@@ -50,6 +54,25 @@ function Show-Bar([int]$Percent, [string]$Phase, [switch]$Finish) {
     # The line ends only where the bar itself ends, so a redirected run stays
     # free of blank lines.
     if ($Finish) { Write-Host "" }
+}
+
+function Find-OpenSSL {
+    $cmd = Get-Command openssl -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    foreach ($candidate in @(
+        (Join-Path $env:ProgramFiles "Git\usr\bin\openssl.exe"),
+        (Join-Path $env:ProgramFiles "Git\mingw64\bin\openssl.exe"))) {
+        if (Test-Path $candidate) { return $candidate }
+    }
+    return $null
+}
+
+function ConvertFrom-HexBytes([string]$Hex) {
+    $bytes = New-Object byte[] ($Hex.Length / 2)
+    for ($i = 0; $i -lt $bytes.Length; $i++) {
+        $bytes[$i] = [Convert]::ToByte($Hex.Substring($i * 2, 2), 16)
+    }
+    return $bytes
 }
 
 function Get-LatestVersion {
@@ -134,14 +157,31 @@ $tmp = Join-Path $env:TEMP ("openbutler-install-" + [guid]::NewGuid().ToString('
 New-Item -ItemType Directory -Path $tmp | Out-Null
 
 try {
-    Download "$base/$Asset" (Join-Path $tmp $Asset) $Asset
-    Download "$base/SHA256SUMS" (Join-Path $tmp "SHA256SUMS") "SHA256SUMS"
+    # Trust first: verify the detached Ed25519 signature over the exact
+    # manifest bytes with the pinned public key, before parsing or
+    # downloading anything else.
+    $openssl = Find-OpenSSL
+    if (-not $openssl) { Die "openssl is required (verifies the release manifest signature); install Git for Windows or OpenSSL and retry." }
+    Download "$base/release-manifest.json" (Join-Path $tmp "release-manifest.json") "release-manifest.json"
+    Download "$base/release-manifest.sig" (Join-Path $tmp "release-manifest.sig") "release-manifest.sig"
+    $spkiPrefix = [byte[]](0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00)
+    [System.IO.File]::WriteAllBytes((Join-Path $tmp "pub.der"), $spkiPrefix + (ConvertFrom-HexBytes $ReleasePubkeyHex))
+    $sigHex = (Get-Content (Join-Path $tmp "release-manifest.sig") -Raw).Trim()
+    [System.IO.File]::WriteAllBytes((Join-Path $tmp "sig.raw"), (ConvertFrom-HexBytes $sigHex))
+    & $openssl pkeyutl -verify -pubin -inkey (Join-Path $tmp "pub.der") -keyform DER -rawin `
+        -in (Join-Path $tmp "release-manifest.json") -sigfile (Join-Path $tmp "sig.raw") *> $null
+    if ($LASTEXITCODE -ne 0) { Die "release manifest signature verification failed ($ReleaseKeyId); refusing to install." }
 
-    $expected = (Get-Content (Join-Path $tmp "SHA256SUMS") | Where-Object { ($_ -split '\s+')[1] -eq $Asset } | Select-Object -First 1)
-    if (-not $expected) { Die "SHA256SUMS does not list $Asset." }
-    $expected = ($expected -split '\s+')[0]
+    $manifest = Get-Content (Join-Path $tmp "release-manifest.json") -Raw | ConvertFrom-Json
+    $target = $manifest.targets.'windows-amd64'
+    if (-not $target) { Die "no install set published for windows-amd64 in release $Version." }
+    $Asset = Split-Path $target.install.url -Leaf
+    Download $target.install.url (Join-Path $tmp $Asset) $Asset
+
+    $actualSize = (Get-Item (Join-Path $tmp $Asset)).Length
+    if ($actualSize -ne [long]$target.install.size) { Die "size mismatch for $Asset (manifest declares $($target.install.size) bytes, got $actualSize)." }
     $actual = (Get-FileHash (Join-Path $tmp $Asset) -Algorithm SHA256).Hash.ToLower()
-    if ($actual -ne $expected) { Die "checksum mismatch for $Asset (expected $expected, got $actual)." }
+    if ($actual -ne $target.install.sha256) { Die "checksum mismatch for $Asset (expected $($target.install.sha256), got $actual)." }
 
     Show-Bar 100 "installing" -Finish
 
@@ -193,6 +233,16 @@ try {
     if ($reportedExecutor -notmatch [regex]::Escape($Executor)) {
         Die "the installed executor does not run (it said: $reportedExecutor)."
     }
+
+    # install.json is the updater's record of what this prefix runs:
+    # product version, exact component versions and the target, straight
+    # from the verified manifest.
+    @{
+        product_version = $manifest.version
+        components = $manifest.components
+        target = "windows-amd64"
+        prefix = $Root
+    } | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $Root "install.json") -Encoding ascii
 
     @(
         "version=$Version"
